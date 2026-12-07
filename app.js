@@ -1,8 +1,3 @@
-
-
-/* =========================================================
-   УТИЛИТЫ И ВАЛИДАЦИЯ
-   ========================================================= */
 const VALIDATION = {
     name: { regex: /^[А-Яа-яЁё\s\-]+$/, msg: "Допустимы только русские буквы, пробелы и дефисы" },
     email: { regex: /^[^\s@]+@[^\s@]+\.[^\s@]+$/, msg: "Введите корректный email" },
@@ -16,8 +11,29 @@ function escapeHtml(str) {
 
 function formatSize(bytes) {
     if (bytes < 1024) return bytes + ' Б';
-    if (bytes < 1024*1024) return (bytes/1024).toFixed(1) + ' КБ';
-    return (bytes/1024/1024).toFixed(1) + ' МБ';
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' КБ';
+    return (bytes / 1024 / 1024).toFixed(1) + ' МБ';
+}
+
+// ⬇️ НОВЫЕ ФУНКЦИИ ДЛЯ РАБОТЫ С ФАЙЛАМИ (Base64) ⬇️
+function fileToBase64(file) {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.readAsDataURL(file);
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = error => reject(error);
+    });
+}
+
+function base64ToBlob(base64String) {
+    const [metadata, data] = base64String.split(',');
+    const mime = metadata.match(/:(.*?);/)[1];
+    const binary = atob(data);
+    const array = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+        array[i] = binary.charCodeAt(i);
+    }
+    return new Blob([array], { type: mime });
 }
 
 // Хеширование пароля (SHA-256) для имитации безопасного хранения
@@ -39,25 +55,22 @@ async function isPasswordCompromised(password) {
         const suffix = hashHex.substring(5);
 
         const response = await fetch(`https://api.pwnedpasswords.com/range/${prefix}`);
-        if (!response.ok) return false; // При ошибке сети не блокируем регистрацию (fail-open)
-        
-    
+        if (!response.ok) return false;
+
         const text = await response.text();
         const lines = text.split('\n');
         for (const line of lines) {
             const [hashSuffix] = line.split(':');
-            if (hashSuffix === suffix) return true; // Пароль найден в утечках!
+            if (hashSuffix === suffix) return true;
         }
         return false;
     } catch (e) {
         console.warn("HIBP check failed, skipping:", e);
-        return false; 
+        return false;
     }
 }
 
-/* =========================================================
-   ХРАНИЛИЩЕ (localStorage)
-   ========================================================= */
+/* ХРАНИЛИЩЕ (localStorage) */
 const Storage = {
     getUsers() { return JSON.parse(localStorage.getItem('conf_users') || '[]'); },
     saveUsers(u) { localStorage.setItem('conf_users', JSON.stringify(u)); },
@@ -76,19 +89,11 @@ const Storage = {
     }
 })();
 
-/* =========================================================
-   АВТОРИЗАЦИЯ / РЕГИСТРАЦИЯ
-   ========================================================= */
 async function register(data) {
-    // 1. Валидация имени
     if (!VALIDATION.name.regex.test(data.name)) return { ok: false, field: 'name', error: VALIDATION.name.msg };
-    // 2. Валидация email
     if (!VALIDATION.email.regex.test(data.email)) return { ok: false, field: 'email', error: VALIDATION.email.msg };
-    // 3. Валидация пароля
     if (!VALIDATION.password.regex.test(data.password)) return { ok: false, field: 'password', error: VALIDATION.password.msg };
-    // 4. Совпадение паролей
     if (data.password !== data.repeatPassword) return { ok: false, field: 'repeatPassword', error: "Пароли не совпадают" };
-    // 5. Согласие
     if (!data.consent) return { ok: false, field: 'consent', error: "Необходимо дать согласие на обработку персональных данных" };
 
     const users = Storage.getUsers();
@@ -96,13 +101,6 @@ async function register(data) {
         return { ok: false, field: 'email', error: "Пользователь с таким email уже существует" };
     }
 
-    // 6. Проверка на скомпрометированный пароль (БОНУС)
-  /*   const compromised = await isPasswordCompromised(data.password);
-    if (compromised) {
-        return { ok: false, field: 'password', error: "Этот пароль найден в базах утечек данных. Пожалуйста, выберите другой." };
-    } */
-
-    // 7. Успех: хешируем и сохраняем
     const passwordHash = await hashPassword(data.password);
     const newUser = {
         id: 'u-' + Date.now(),
@@ -120,34 +118,50 @@ async function register(data) {
 async function login(email, password) {
     const users = Storage.getUsers();
     const user = users.find(u => u.email.toLowerCase() === email.toLowerCase());
-    
+
     if (!user) return { ok: false, error: "Пользователь с таким email не найден" };
-    
+
     const inputHash = await hashPassword(password);
     if (inputHash !== user.passwordHash) return { ok: false, error: "Неверный пароль" };
-    
+
     Storage.setCurrentUser(user);
     return { ok: true };
 }
 
 function logout() {
     Storage.setCurrentUser(null);
-    navigate('');
+    window.location.hash = '';
+    render(); // ⬅️ ЯВНО ВЫЗЫВАЕМ RENDER
 }
 
-/* =========================================================
-   РАБОТА С ЗАЯВКАМИ
-   ========================================================= */
-function createApplication(data, currentUser) {
+/* РАБОТА С ЗАЯВКАМИ */
+// ⬇️ ИЗМЕНЕНО: теперь async и сохраняет Base64 в localStorage ⬇️
+async function createApplication(data, currentUser) {
     const apps = Storage.getApps();
+
+    // Конвертируем файлы в Base64 для сохранения в localStorage
+    const reportBase64 = await fileToBase64(data.reportFile);
+    const presentationBase64 = await fileToBase64(data.presentationFile);
+
     const newApp = {
         id: 'app-' + Date.now(),
         authorId: currentUser.id,
         authorName: currentUser.name,
         authorEmail: currentUser.email,
-        ...data,
+        title: data.title,
+        speakerInfo: data.speakerInfo,
+        topic: data.topic,
+        description: data.description,
+        reportFileName: data.reportFile.name,
+        reportFileSize: data.reportFile.size,
+        presentationFileName: data.presentationFile.name,
+        presentationFileSize: data.presentationFile.size,
+        // ⬇️ СОХРАНЯЕМ BASE64 В БАЗУ ⬇️
+        reportBase64: reportBase64,
+        presentationBase64: presentationBase64,
         createdAt: new Date().toISOString()
     };
+
     apps.push(newApp);
     Storage.saveApps(apps);
     return newApp;
@@ -157,53 +171,45 @@ function getMyApplications(userId) { return Storage.getApps().filter(a => a.auth
 function getAllApplications() { return Storage.getApps(); }
 function getApplicationById(id) { return Storage.getApps().find(a => a.id === id); }
 
-/* =========================================================
-   РОУТЕР (SPA)
-   ========================================================= */
+/* РОУТЕР (SPA) */
 function navigate(route) { window.location.hash = route; }
 
-// СТАРТОВАЯ СТРАНИЦА ПРИ ЗАГРУЗКЕ DOM ДЕРЕВА
 function render() {
     const hash = window.location.hash.replace('#', '') || '';
     const user = Storage.getCurrentUser();
     const [page, param] = hash.split('/');
-  
+
     renderHeader(user);
     const main = document.querySelector('main');
     main.innerHTML = '';
 
-    // Защита прямых ссылок для гостей
     if (!user && (page === 'new' || page === 'app')) {
         navigate('login');
         return;
     }
 
     switch (page) {
-        case 'login':    return renderLoginPage(main);
+        case 'login': return renderLoginPage(main);
         case 'register': return renderRegisterPage(main);
-        case 'new':      return renderNewAppPage(main, user);
-        case 'app':      return renderAppDetailPage(main, param, user);
-        default:         return renderHomePage(main, user);
+        case 'new': return renderNewAppPage(main, user);
+        case 'app': return renderAppDetailPage(main, param, user);
+        default: return renderHomePage(main, user);
     }
 }
 
-// ШАПКА САЙТА
 function renderHeader(user) {
     const header = document.getElementById('site-header');
     header.innerHTML = `
         <h1 onclick="navigate('')">🎤 Конференция 2026</h1>
         <nav>
             ${user
-                ? `<span style="margin-right:10px;">Привет, ${escapeHtml(user.name)}!</span><button onclick="logout()">Выход</button>`
-                : `<a href="#login">Вход</a><a href="#register">Регистрация</a>`
-            }
+            ? `<span style="margin-right:10px;">Привет, ${escapeHtml(user.name)}!</span><button onclick="logout()">Выход</button>`
+            : `<a href="#login">Вход</a><a href="#register">Регистрация</a>`
+        }
         </nav>
     `;
 }
 
-/* =========================================================
-   СТРАНИЦЫ
-   ========================================================= */
 function renderHomePage(main, user) {
     if (!user) {
         main.innerHTML = `
@@ -262,15 +268,15 @@ function renderLoginPage(main) {
                 <p style="margin-top:10px; font-size:13px; color:#7f8c8d;">Демо-админ: <code>admin@conf.ru / Admin2026!</code></p>
             </form>
         </div>`;
-    
+
     document.getElementById('login-form').addEventListener('submit', async (e) => {
         e.preventDefault();
         const btn = document.getElementById('login-btn');
         btn.disabled = true; btn.textContent = 'Проверка...';
-        
+
         const fd = new FormData(e.target);
         const res = await login(fd.get('email'), fd.get('password'));
-        
+
         btn.disabled = false; btn.textContent = 'Войти';
         if (res.ok) navigate('');
         else document.getElementById('login-error').innerHTML = `<div class="alert alert-error">${res.error}</div>`;
@@ -333,9 +339,8 @@ function renderRegisterPage(main) {
         btn.disabled = false; btn.textContent = 'Зарегистрироваться';
 
         if (res.ok) {
-            navigate(''); // Редирект на главную после успешной регистрации и авто-авторизации
+            navigate('');
         } else {
-            // Показываем ошибку и сохраняем значения (они и так сохранены в DOM, так как мы не перерисовываем форму)
             document.getElementById('reg-error').innerHTML = `<div class="alert alert-error">${res.error}</div>`;
             if (res.field) {
                 if (res.field === 'consent') {
@@ -390,18 +395,26 @@ function renderNewAppPage(main, user) {
             </form>
         </div>`;
 
-    document.getElementById('app-form').addEventListener('submit', (e) => {
+    // ⬇️ ИЗМЕНЕНО: добавлен async/await ⬇️
+    document.getElementById('app-form').addEventListener('submit', async (e) => {
         e.preventDefault();
         if (validateAppForm(e.target)) {
             const fd = new FormData(e.target);
-            const rFile = fd.get('reportFile'), pFile = fd.get('presentationFile');
-            const app = createApplication({
-                title: fd.get('title').trim(), speakerInfo: fd.get('speakerInfo').trim(),
-                topic: fd.get('topic'), description: fd.get('description').trim(),
-                reportFileName: rFile.name, reportFileSize: rFile.size,
-                presentationFileName: pFile.name, presentationFileSize: pFile.size
+            const rFile = fd.get('reportFile');
+            const pFile = fd.get('presentationFile');
+
+            const app = await createApplication({
+                title: fd.get('title').trim(),
+                speakerInfo: fd.get('speakerInfo').trim(),
+                topic: fd.get('topic'),
+                description: fd.get('description').trim(),
+                reportFile: rFile,
+                presentationFile: pFile
             }, user);
-            navigate('app/' + app.id);
+
+            if (app) {
+                navigate('app/' + app.id);
+            }
         }
     });
 }
@@ -416,10 +429,10 @@ function validateAppForm(form) {
     if (!fd.get('description').trim()) { markError(form, 'description'); valid = false; }
 
     const rFile = fd.get('reportFile');
-    if (!rFile?.name || !['doc','docx','pdf'].includes(rFile.name.split('.').pop().toLowerCase()) || rFile.size > CONFIG.maxFileSize.report) { markError(form, 'reportFile'); valid = false; }
+    if (!rFile?.name || !['doc', 'docx', 'pdf'].includes(rFile.name.split('.').pop().toLowerCase()) || rFile.size > CONFIG.maxFileSize.report) { markError(form, 'reportFile'); valid = false; }
 
     const pFile = fd.get('presentationFile');
-    if (!pFile?.name || !['ppt','pptx','pdf'].includes(pFile.name.split('.').pop().toLowerCase()) || pFile.size > CONFIG.maxFileSize.presentation) { markError(form, 'presentationFile'); valid = false; }
+    if (!pFile?.name || !['ppt', 'pptx', 'pdf'].includes(pFile.name.split('.').pop().toLowerCase()) || pFile.size > CONFIG.maxFileSize.presentation) { markError(form, 'presentationFile'); valid = false; }
     return valid;
 }
 
@@ -428,26 +441,97 @@ function markError(form, fieldName) {
     if (input) input.closest('.form-group').classList.add('has-error');
 }
 
+// ⬇️ ПОЛНОСТЬЮ ПЕРЕПИСАНА: восстанавливает файлы из Base64 ⬇️
 function renderAppDetailPage(main, appId, user) {
     const app = getApplicationById(appId);
-    if (!app) { main.innerHTML = `<div class="card"><h2>Заявка не найдена</h2><p><a href="#" onclick="navigate('');return false;">← На главную</a></p></div>`; return; }
-    if (!user.isAdmin && app.authorId !== user.id) { main.innerHTML = `<div class="card"><h2>Доступ запрещён</h2><p>Вы можете просматривать только свои заявки.</p><p><a href="#" onclick="navigate('');return false;">← На главную</a></p></div>`; return; }
+    
+    if (!app) {
+        main.innerHTML = `
+            <div class="card">
+                <h2>Заявка не найдена</h2>
+                <p>Возможно, она была удалена или ссылка неверна.</p>
+                <p style="margin-top:15px;">
+                    <a href="#" class="btn btn-secondary" onclick="navigate('');return false;">← На главную</a>
+                </p>
+            </div>`;
+        return;
+    }
+
+    if (!user.isAdmin && app.authorId !== user.id) {
+        main.innerHTML = `
+            <div class="card">
+                <h2>Доступ запрещён</h2>
+                <p>Вы можете просматривать только свои заявки.</p>
+                <p style="margin-top:15px;">
+                    <a href="#" class="btn btn-secondary" onclick="navigate('');return false;">← На главную</a>
+                </p>
+            </div>`;
+        return;
+    }
+
+    // ⬇️ ВОССТАНАВЛИВАЕМ ФАЙЛЫ ИЗ BASE64 ⬇️
+    let reportUrl = '#';
+    let presUrl = '#';
+
+    try {
+        if (app.reportBase64) {
+            const reportBlob = base64ToBlob(app.reportBase64);
+            reportUrl = URL.createObjectURL(reportBlob);
+        }
+    } catch (e) {
+        console.warn('Не удалось восстановить файл отчёта:', e);
+    }
+
+    try {
+        if (app.presentationBase64) {
+            const presBlob = base64ToBlob(app.presentationBase64);
+            presUrl = URL.createObjectURL(presBlob);
+        }
+    } catch (e) {
+        console.warn('Не удалось восстановить презентацию:', e);
+    }
+
+    function fileLink(url, name, size, icon) {
+        if (url === '#' || !name) {
+            return `<span class="file-link" style="opacity:0.5;cursor:not-allowed;">${icon} ${escapeHtml(name || 'Файл недоступен')} (${formatSize(size || 0)})</span>`;
+        }
+        return `<a href="${url}" class="file-link" download="${escapeHtml(name)}">${icon} ${escapeHtml(name)} (${formatSize(size)})</a>`;
+    }
 
     main.innerHTML = `
         <div class="card">
             <h2>${escapeHtml(app.title)}</h2>
-            <p style="color:#7f8c8d; margin-bottom:20px;">Автор: ${escapeHtml(app.authorName)} (${escapeHtml(app.authorEmail)})</p>
-            <div class="detail-section"><h4>О докладчике</h4><p>${escapeHtml(app.speakerInfo).replace(/\n/g, '<br>')}</p></div>
-            <div class="detail-section"><h4>Тематика</h4><div class="topic">${escapeHtml(app.topic)}</div></div>
-            <div class="detail-section"><h4>Описание доклада</h4><p>${escapeHtml(app.description).replace(/\n/g, '<br>')}</p></div>
+            <p style="color:#7f8c8d; margin-bottom:20px;">
+                Автор: ${escapeHtml(app.authorName)} (${escapeHtml(app.authorEmail)})
+            </p>
+
+            <div class="detail-section">
+                <h4>О докладчике</h4>
+                <p>${escapeHtml(app.speakerInfo).replace(/\n/g, '<br>')}</p>
+            </div>
+
+            <div class="detail-section">
+                <h4>Тематика</h4>
+                <div class="topic">${escapeHtml(app.topic)}</div>
+            </div>
+
+            <div class="detail-section">
+                <h4>Описание доклада</h4>
+                <p>${escapeHtml(app.description).replace(/\n/g, '<br>')}</p>
+            </div>
+
             <div class="detail-section">
                 <h4>Прикреплённые файлы</h4>
-                <a href="#" class="file-link" onclick="alert('В прототипе файл не загружен на сервер, только верстка');return false;">📄 ${escapeHtml(app.reportFileName)} (${formatSize(app.reportFileSize)})</a>
-                <a href="#" class="file-link" onclick="alert('В прототипе файл не загружен на сервер, только верстка');return false;">📊 ${escapeHtml(app.presentationFileName)} (${formatSize(app.presentationFileSize)})</a>
+                ${fileLink(reportUrl, app.reportFileName, app.reportFileSize, '📄')}
+                ${fileLink(presUrl, app.presentationFileName, app.presentationFileSize, '📊')}
             </div>
-            <p style="margin-top:25px;"><a href="#" class="btn btn-secondary" onclick="history.back();return false;">← Назад</a></p>
-        </div>`;
+
+            <p style="margin-top:25px;">
+                <a href="#" class="btn btn-secondary" onclick="navigate('');return false;">← Назад к списку</a>
+            </p>
+        </div>
+    `;
 }
 
-window.addEventListener('hashchange', render);
 window.addEventListener('DOMContentLoaded', render);
+window.addEventListener('hashchange', render);
